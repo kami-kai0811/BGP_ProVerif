@@ -1,0 +1,1063 @@
+(* R1だけがROVとASPAの両方を使い、他の正常ASはどちらも使わない、7 ASのBGP経路制御モデル。 *)
+(* O: baseを広告する正規起点、A: 公開チャネルから任意の広告を送る攻撃者、AS1・AS2・AS3・R1・R2: 共通の規則で受信・選択・再広告する正常AS。 *)
+(* AS間関係・輸出規則・ROA/ASPA登録は固定し、各ASの経路は受信した広告から計算する。PATH長・転送ホップ数・subprefixの個数に上限はない。 *)
+
+(* 型の異なる値を区別して解析する。 *)
+set ignoreTypes = false.
+(* 1クエリあたりの反例再構成の試行回数を40回にする。 *)
+set reconstructTrace = 40.
+
+(* ASN: ASの識別子。o: 正規起点、a: 攻撃者、as1・as2・as3・r1・r2: 正常AS。 *)
+type ASN.
+const o,a,as1,as2,as3,r1,r2: ASN.
+
+(* PATH: AS_PATHを表すリスト。nil_path: 空のリスト、cons: 先頭にASを追加する。 *)
+type PATH.
+const nil_path: PATH.
+fun cons(ASN,PATH): PATH [data].
+
+(* PREFIX: 広告対象のアドレス範囲。base: 正規の範囲。base以外の値はprocessで生成する名前で、baseの内側の兄弟subprefixを表す。 *)
+type PREFIX.
+const base: PREFIX.
+(* newpfx: 生成したsubprefixの名前を攻撃者Aへ公開するチャネル。 *)
+free newpfx: channel.
+
+(* REL: 自ASから見た隣接ASの立場。customer: 顧客、peer: 対等な接続相手、provider: 上流の接続先。 *)
+type REL.
+const customer,peer,provider: REL.
+
+(* STATUS: ROV・ASPAの検証結果。valid: 有効、invalid: 無効、unknown: 情報不足で不明、unchecked: 未検証。 *)
+type STATUS.
+const valid,invalid,unknown,unchecked: STATUS.
+
+(* WIRE: 回線上の広告内容。withdraw: Aが送る撤回、no_ad: 広告する経路がないことを表す内部の撤回、update: AS_PATHを持つ経路広告。 *)
+type WIRE.
+const withdraw,no_ad: WIRE.
+fun update(PATH): WIRE [data].
+(* tagged(広告,bool): Aから受理した経路の観測用の記録。受信時の広告と、AS_PATHの末尾ASがOかどうかをまとめる。 *)
+fun tagged(WIRE,bool): WIRE [data].
+
+(* KIND: 観測用の経路の由来。original: Oの初期広告由来。
+   via(入口AS,広告,リーク一致): Aの広告由来で、最初に受け取ったAS・広告内容・ルートリーク条件との一致をまとめる。 *)
+type KIND.
+const original: KIND.
+fun via(ASN,WIRE,bool): KIND [data].
+
+(* MARK: 観測用の印。mark(由来,初回条件): 経路の由来と、初回更新だけでできた経路かどうかをまとめる。 *)
+type MARK.
+fun mark(KIND,bool): MARK [data].
+
+(* ROUTE: 受理した経路。absent: 経路なし、undet: 静止検査で未観測。
+   route(受信元AS,PATH,起点AS,優先度,PATH長,印): 経路データ。 *)
+type ROUTE.
+const absent,undet: ROUTE.
+fun route(ASN,PATH,ASN,nat,nat,MARK): ROUTE [data].
+
+(* NBRS: 隣接ASのリスト。no_nb: 空のリスト、nb: 先頭にASを追加する。 *)
+type NBRS.
+const no_nb: NBRS.
+fun nb(ASN,NBRS): NBRS [data].
+
+(* HIST: 観測用の更新履歴。h_none: 未更新、h_first: 初回条件成立、h_later: 初回・切替の条件外。
+   h_try(旧経路): 旧経路からの切替を確認中、h_switch(旧経路): 旧経路からの切替条件成立。 *)
+type HIST.
+const h_none,h_first,h_later: HIST.
+fun h_try(ROUTE): HIST [data].
+fun h_switch(ROUTE): HIST [data].
+
+(* CERT: 転送の観測条件の認定。c_none: 認定なし、c_direct: 初回経路で整合、c_div: 途中の切替・詳細経路で迂回。 *)
+type CERT.
+const c_none,c_direct,c_div: CERT.
+
+(* DEST: データの宛先。 *)
+type DEST.
+(* inside(q): 最も詳細な所属prefixがqである宛先。 *)
+fun inside(PREFIX): DEST [data].
+(* home(宛先): 宛先が属する最も詳細なprefixを取り出す。 *)
+reduc forall q:PREFIX; home(inside(q))=q.
+
+(* RESULT: データ転送の結果。at_o: Oに到達、at_a: Aに到達、no_path: 経路なし、fwd_loop: 静止検査の経路表上で転送ループを検出。 *)
+type RESULT.
+const at_o,at_a,no_path,fwd_loop: RESULT.
+
+(* AST: 静止検査でのR1のA用候補セルの状態。s_never: 未更新、s_cleared: 更新済みで候補が空。 *)
+type AST.
+const s_never,s_cleared: AST.
+
+(* METRICS: ASPA下流検証の集計値。metrics(n,minup,maxup,mindown,maxdown)。
+   n: 同一ASNの連続を除いたPATH長、minup・maxup: validだけ・unknownも含めて数えた末尾区間長、mindown・maxdown: 同じ2条件での不足量。 *)
+type METRICS.
+fun metrics(nat,nat,nat,nat,nat): METRICS [data].
+
+(* UP: ASPA上流検証の状態。upst(ok,allv): ok はinvalidがないか、allv は全てvalidか。 *)
+type UP.
+fun upst(bool,bool): UP [data].
+
+(* relation(x,y): AS xから見た隣接AS yの立場。 *)
+reduc relation(a,o)=peer;
+  relation(a,r1)=provider;
+  relation(as1,as2)=provider;
+  relation(as1,o)=customer;
+  relation(as1,r1)=peer;
+  relation(as2,as1)=customer;
+  relation(as2,as3)=provider;
+  relation(as2,r1)=provider;
+  relation(as3,as2)=customer;
+  relation(as3,r1)=provider;
+  relation(r1,a)=customer;
+  relation(r1,as1)=peer;
+  relation(r1,as2)=customer;
+  relation(r1,as3)=customer;
+  relation(r1,r2)=customer;
+  relation(r2,r1)=provider.
+(* out_neighbors(AS): 正常ASが広告を送る隣接ASのリスト。R1のリストにAは含まない。 *)
+reduc out_neighbors(as1)=nb(as2,nb(r1,no_nb));
+  out_neighbors(as2)=nb(as1,nb(as3,nb(r1,no_nb)));
+  out_neighbors(as3)=nb(as2,nb(r1,no_nb));
+  out_neighbors(r1)=nb(as1,nb(as2,nb(as3,nb(r2,no_nb))));
+  out_neighbors(r2)=nb(r1,no_nb).
+
+(* in_neighbors(AS): 正常ASが受信候補を比較する隣接ASの順番。優先度とPATH長が同じ候補では、先に見た経路を残す。 *)
+reduc in_neighbors(as1)=nb(as2,nb(o,nb(r1,no_nb)));
+  in_neighbors(as2)=nb(as1,nb(as3,nb(r1,no_nb)));
+  in_neighbors(as3)=nb(as2,nb(r1,no_nb));
+  in_neighbors(r1)=nb(a,nb(as1,nb(as2,nb(as3,nb(r2,no_nb)))));
+  in_neighbors(r2)=nb(r1,no_nb).
+
+(* check_rov(AS): そのASがROVを使うか。true: 使う、false: 使わない。 *)
+reduc check_rov(as1)=false;
+  check_rov(as2)=false;
+  check_rov(as3)=false;
+  check_rov(r1)=true;
+  check_rov(r2)=false.
+
+(* check_aspa(AS): そのASがASPAを使うか。true: 使う、false: 使わない。 *)
+reduc check_aspa(as1)=false;
+  check_aspa(as2)=false;
+  check_aspa(as3)=false;
+  check_aspa(r1)=true;
+  check_aspa(r2)=false.
+
+(* ASPA登録: OだけがAS1をproviderとして登録している。
+   照合結果は、顧客側がOで相手がAS1ならvalid、顧客側がOで相手がAS1以外ならinvalid、顧客側がO以外ならunknown。
+   この登録内容は、述語upscan・downscanの節に組み込まれている。 *)
+
+(* pref(関係): 経路の優先度。customer=3、peer=2、provider=1で、大きい値を優先する。 *)
+letfun pref(role:REL) =
+ if role=customer then 3 else if role=peer then 2 else 1.
+(* rov(prefix,起点AS): ROA相当の判定。Oが広告するbaseだけをvalidとし、subprefixを含むそれ以外はinvalidとする。 *)
+letfun rov(p:PREFIX,origin:ASN) =
+ if p=base && origin=o then valid else invalid.
+
+(* aspa_down(集計値): 下流検証の判定。unknownを許しても条件を満たせなければinvalid、validだけでは満たせなければunknown、それ以外はvalid。 *)
+letfun aspa_down(m:METRICS) =
+ let metrics(n:nat,minup:nat,maxup:nat,mindown:nat,maxdown:nat)=m in
+ if maxup<maxdown then invalid else if minup<mindown then unknown else valid.
+
+(* aspa_up(状態): 上流検証の判定。ok=falseならinvalid、allv=falseならunknown、両方trueならvalid。 *)
+letfun aspa_up(u:UP) =
+ let upst(ok:bool,allv:bool)=u in
+ if ok=false then invalid else if allv=false then unknown else valid.
+
+(* best_of(現在の最良経路,比較候補): 優先度が高い方、同じ優先度ならPATHが短い方を選び、同じなら現在の経路を残す。
+   比較候補が経路なしなら現在の経路を、現在の経路がなければ比較候補を返す。 *)
+letfun best_of(current:ROUTE,candidate:ROUTE) =
+ let route(cn:ASN,cp:PATH,co:ASN,cr:nat,cl:nat,cm:MARK)=candidate in
+   (let route(bn:ASN,bp:PATH,bo:ASN,br:nat,bl:nat,bm:MARK)=current in
+      (if cr>br || (cr=br && cl<bl) then candidate else current)
+    else candidate)
+ else current.
+
+(* export_wire(自AS,送信先,選択経路): 輸出規則に従って送信先への広告を作る。受信元へは返さず、customer由来の経路は他の隣接ASへ、
+   それ以外の経路はcustomerだけへ、PATHの先頭に自ASを付けて広告する。広告しない場合はno_adを返す。 *)
+letfun export_wire(me:ASN,to:ASN,r:ROUTE) =
+ let route(from:ASN,path:PATH,origin:ASN,rank:nat,length:nat,m:MARK)=r in
+   (if to<>from && (relation(me,from)=customer || relation(me,to)=customer)
+    then update(cons(me,path)) else no_ad)
+ else no_ad.
+
+(* dullからfirst_matchesまでは、観測用の印と更新履歴を扱う補助関数。 *)
+(* dull(経路): 経路の観測用の初回条件だけをfalseにする。経路がなければabsentを返す。 *)
+letfun dull(r:ROUTE) =
+ let route(f:ASN,pa:PATH,og:ASN,rk:nat,l:nat,mark(k:KIND,dd:bool))=r in route(f,pa,og,rk,l,mark(k,false))
+ else absent.
+(* out_mark(経路,履歴): 広告に付ける印を作る。経路の由来を引き継ぎ、履歴がh_firstなら初回条件をtrueにする。 *)
+letfun out_mark(r:ROUTE,h:HIST) =
+ let route(f:ASN,pa:PATH,og:ASN,rk:nat,l:nat,mark(k:KIND,dd:bool))=r in mark(k,h=h_first)
+ else mark(original,h=h_first).
+(* plain(経路): O由来で初回条件を満たす経路ならtrueを返す。 *)
+letfun plain(r:ROUTE) =
+ let route(f:ASN,pa:PATH,og:ASN,rk:nat,l:nat,mark(k:KIND,dd:bool))=r in (k=original && dd=true)
+ else false.
+(* entered_at(由来,AS): Aの広告を最初に受け取ったASが、指定したASと一致するかを調べる。 *)
+letfun entered_at(k:KIND,me:ASN) =
+ let via(en:ASN,ew:WIRE,matched:bool)=k in en=me else false.
+(* from_of(経路): 経路を受信した隣接ASを取り出す。 *)
+letfun from_of(r:ROUTE) =
+ let route(f:ASN,pa:PATH,og:ASN,rk:nat,l:nat,mk:MARK)=r in f.
+(* old_matches(履歴,期待PATH): 切替前の旧経路のPATHが、前ホップから期待されたPATHと一致するかを調べる。 *)
+letfun old_matches(h:HIST,expect:PATH) =
+ let h_switch(route(f:ASN,pa:PATH,og:ASN,rk:nat,l:nat,mk:MARK))=h in pa=expect
+ else false.
+(* first_matches(経路,履歴,期待PATH): O由来・初回条件・h_first・PATH一致を全て満たすかを調べる。 *)
+letfun first_matches(r:ROUTE,h:HIST,expect:PATH) =
+ let route(f:ASN,pa:PATH,og:ASN,rk:nat,l:nat,mark(k:KIND,dd:bool))=r in
+   (h=h_first && k=original && dd=true && pa=expect)
+ else false.
+
+(* broken_tail は、残りのPATHが cons でも nil_path でもないときだけ true を返す。 *)
+fun broken_tail(PATH): bool
+reduc forall x:ASN,t:PATH; broken_tail(cons(x,t)) = false
+otherwise broken_tail(nil_path) = false
+otherwise forall t:PATH; broken_tail(t) = true.
+pred walk(ASN,ASN,PATH,nat,ASN). (* 正常な末尾まで自ASを含まない経路の長さと起点AS。 *)
+pred malformed(ASN,PATH). (* 自ASを含まず、不正な末尾に達する経路。 *)
+pred loops(ASN,PATH,nat). (* 自ASの最初の出現位置。 *)
+pred upscan(UP,ASN,PATH,UP). (* ASPAの上流検証。 *)
+pred downscan(METRICS,ASN,PATH,METRICS). (* ASPAの下流検証。 *)
+clauses
+ (* walkは、prevの後ろが2要素以下のリストを前提のない節で、それより長いリストを前提付きの1つの節で扱う。 *)
+ forall me:ASN,prev:ASN; walk(me,prev,nil_path,1,prev);
+ forall me:ASN,prev:ASN,x:ASN; x<>me -> walk(me,prev,cons(x,nil_path),2,x);
+ forall me:ASN,prev:ASN,x:ASN,y:ASN; x<>me && y<>me -> walk(me,prev,cons(x,cons(y,nil_path)),3,y);
+ forall me:ASN,prev:ASN,x:ASN,y:ASN,z:ASN,t:PATH,n:nat,last:ASN;
+   x<>me && walk(me,x,cons(y,cons(z,t)),n,last) -> walk(me,prev,cons(x,cons(y,cons(z,t))),n+1,last);
+ forall me:ASN,t:PATH; broken_tail(t)=true -> malformed(me,t);
+ forall me:ASN,x:ASN,t:PATH; x<>me && malformed(me,t) -> malformed(me,cons(x,t));
+ forall me:ASN,t:PATH; loops(me,cons(me,t),1);
+ forall me:ASN,x:ASN,y:ASN,t:PATH,k:nat;
+   x<>me && loops(me,cons(y,t),k) -> loops(me,cons(x,cons(y,t)),k+1);
+ (* upscan: PATHの隣り合う2 AS（near: 受信側、far: 起点側）を受信側から順に見て、farがnearをproviderとして登録しているかを照合する。
+    同じASNの連続は飛ばす。invalidが1組でもあればupst(false,false)、invalidがなくunknownがあればupst(true,false)、全てvalidならupst(true,true)になる。
+    照合結果は、far=oかつnear=as1ならvalid、far=oかつnear<>as1ならinvalid、それ以外はunknown。 *)
+ forall u:UP,prev:ASN; upscan(u,prev,nil_path,u);
+ forall prev:ASN,next:ASN,t:PATH,uo:UP;
+   upscan(upst(false,false),next,t,uo) -> upscan(upst(false,false),prev,cons(next,t),uo);
+ forall prev:ASN,t:PATH,uo:UP;
+   prev<>o && prev<>as1 && upscan(upst(false,false),o,t,uo) -> upscan(upst(true,false),prev,cons(o,t),uo);
+ forall prev:ASN,next:ASN,t:PATH,uo:UP;
+   next<>o && upscan(upst(true,false),next,t,uo) -> upscan(upst(true,false),prev,cons(next,t),uo);
+ forall t:PATH,uo:UP; upscan(upst(true,false),o,t,uo) -> upscan(upst(true,false),as1,cons(o,t),uo);
+ forall t:PATH,uo:UP; upscan(upst(true,false),o,t,uo) -> upscan(upst(true,false),o,cons(o,t),uo);
+ forall prev:ASN,t:PATH,uo:UP;
+   upscan(upst(true,true),prev,t,uo) -> upscan(upst(true,true),prev,cons(prev,t),uo);
+ forall prev:ASN,t:PATH,uo:UP;
+   prev<>o && prev<>as1 && upscan(upst(false,false),o,t,uo) -> upscan(upst(true,true),prev,cons(o,t),uo);
+ forall t:PATH,uo:UP; upscan(upst(true,true),o,t,uo) -> upscan(upst(true,true),as1,cons(o,t),uo);
+ forall prev:ASN,next:ASN,t:PATH,uo:UP;
+   prev<>next && next<>o && upscan(upst(true,false),next,t,uo) -> upscan(upst(true,true),prev,cons(next,t),uo);
+ (* downscan: 同じ順に2 ASずつ見て、集計値metrics(n,minup,maxup,mindown,maxdown)を更新する。同じASNの連続は飛ばす。
+    up はfarがnearをproviderとして登録しているか、down はnearがfarをproviderとして登録しているかの照合結果で、1組ごとに次のように更新する。
+    nは+1。minupはup=validなら+1、それ以外は1に戻す。maxupはup<>invalidなら+1、それ以外は1に戻す。
+    mindownは0かつdown=validなら0のまま、それ以外は+1。maxdownは0かつdown<>invalidなら0のまま、それ以外は+1。 *)
+ forall m:METRICS,prev:ASN; downscan(m,prev,nil_path,m);
+ forall m:METRICS,mo:METRICS,prev:ASN,t:PATH;
+   downscan(m,prev,t,mo) -> downscan(m,prev,cons(prev,t),mo);
+ (* far=o、near=as1、maxdown=0の場合。upはvalid、downはunknown。 *)
+ forall n:nat,minup:nat,maxup:nat,mo:METRICS,t:PATH,mindown:nat;
+   downscan(metrics(n+1,minup+1,maxup+1,mindown+1,0),o,t,mo)
+   -> downscan(metrics(n,minup,maxup,mindown,0),as1,cons(o,t),mo);
+ (* far=o、near=as1、maxdown>0の場合。upはvalid、downはunknown。 *)
+ forall n:nat,minup:nat,maxup:nat,mo:METRICS,t:PATH,mindown:nat,maxdown:nat;
+   downscan(metrics(n+1,minup+1,maxup+1,mindown+1,maxdown+2),o,t,mo)
+   -> downscan(metrics(n,minup,maxup,mindown,maxdown+1),as1,cons(o,t),mo);
+ (* far=o、nearがas1でもoでもない、maxdown=0の場合。upはinvalid、downはunknown。 *)
+ forall n:nat,minup:nat,maxup:nat,mo:METRICS,t:PATH,mindown:nat,near:ASN;
+   near<>as1 && near<>o && downscan(metrics(n+1,1,1,mindown+1,0),o,t,mo)
+   -> downscan(metrics(n,minup,maxup,mindown,0),near,cons(o,t),mo);
+ (* far=o、nearがas1でもoでもない、maxdown>0の場合。upはinvalid、downはunknown。 *)
+ forall n:nat,minup:nat,maxup:nat,mo:METRICS,t:PATH,mindown:nat,maxdown:nat,near:ASN;
+   near<>as1 && near<>o && downscan(metrics(n+1,1,1,mindown+1,maxdown+2),o,t,mo)
+   -> downscan(metrics(n,minup,maxup,mindown,maxdown+1),near,cons(o,t),mo);
+ (* near=o、far=as1、mindown=0・maxdown=0の場合。upはunknown、downはvalid。 *)
+ forall n:nat,minup:nat,maxup:nat,mo:METRICS,t:PATH;
+   downscan(metrics(n+1,1,maxup+1,0,0),as1,t,mo)
+   -> downscan(metrics(n,minup,maxup,0,0),o,cons(as1,t),mo);
+ (* near=o、far=as1、mindown=0・maxdown>0の場合。upはunknown、downはvalid。 *)
+ forall n:nat,minup:nat,maxup:nat,mo:METRICS,t:PATH,maxdown:nat;
+   downscan(metrics(n+1,1,maxup+1,0,maxdown+2),as1,t,mo)
+   -> downscan(metrics(n,minup,maxup,0,maxdown+1),o,cons(as1,t),mo);
+ (* near=o、far=as1、mindown>0・maxdown=0の場合。upはunknown、downはvalid。 *)
+ forall n:nat,minup:nat,maxup:nat,mo:METRICS,t:PATH,mindown:nat;
+   downscan(metrics(n+1,1,maxup+1,mindown+2,0),as1,t,mo)
+   -> downscan(metrics(n,minup,maxup,mindown+1,0),o,cons(as1,t),mo);
+ (* near=o、far=as1、mindown>0・maxdown>0の場合。upはunknown、downはvalid。 *)
+ forall n:nat,minup:nat,maxup:nat,mo:METRICS,t:PATH,mindown:nat,maxdown:nat;
+   downscan(metrics(n+1,1,maxup+1,mindown+2,maxdown+2),as1,t,mo)
+   -> downscan(metrics(n,minup,maxup,mindown+1,maxdown+1),o,cons(as1,t),mo);
+ (* near=o、farがoでもas1でもない場合。upはunknown、downはinvalid。 *)
+ forall n:nat,minup:nat,maxup:nat,mo:METRICS,t:PATH,mindown:nat,maxdown:nat,far:ASN;
+   far<>o && far<>as1 && downscan(metrics(n+1,1,maxup+1,mindown+1,maxdown+1),far,t,mo)
+   -> downscan(metrics(n,minup,maxup,mindown,maxdown),o,cons(far,t),mo);
+ (* near<>o、far<>o、near<>far、maxdown=0の場合。upもdownもunknown。 *)
+ forall n:nat,minup:nat,maxup:nat,mo:METRICS,t:PATH,mindown:nat,near:ASN,far:ASN;
+   near<>o && far<>o && near<>far && downscan(metrics(n+1,1,maxup+1,mindown+1,0),far,t,mo)
+   -> downscan(metrics(n,minup,maxup,mindown,0),near,cons(far,t),mo);
+ (* near<>o、far<>o、near<>far、maxdown>0の場合。upもdownもunknown。 *)
+ forall n:nat,minup:nat,maxup:nat,mo:METRICS,t:PATH,mindown:nat,maxdown:nat,near:ASN,far:ASN;
+   near<>o && far<>o && near<>far && downscan(metrics(n+1,1,maxup+1,mindown+1,maxdown+2),far,t,mo)
+   -> downscan(metrics(n,minup,maxup,mindown,maxdown+1),near,cons(far,t),mo).
+
+(* 証明探索で、末尾がまだ変数のリストに対するupscan・downscanを展開せず、節の前提に残すよう指定する。 *)
+select s1:UP,pv:ASN,e0:ASN,t:PATH,s2:UP; upscan( *s1, *pv,cons( *e0,t), *s2)/-5000.
+select s1:UP,pv:ASN,e0,e1:ASN,t:PATH,s2:UP; upscan( *s1, *pv,cons( *e0,cons( *e1,t)), *s2)/-5000.
+select s1:UP,pv:ASN,e0,e1,e2:ASN,t:PATH,s2:UP; upscan( *s1, *pv,cons( *e0,cons( *e1,cons( *e2,t))), *s2)/-5000.
+select s1:METRICS,pv:ASN,e0:ASN,t:PATH,s2:METRICS; downscan( *s1, *pv,cons( *e0,t), *s2)/-5000.
+select s1:METRICS,pv:ASN,e0,e1:ASN,t:PATH,s2:METRICS; downscan( *s1, *pv,cons( *e0,cons( *e1,t)), *s2)/-5000.
+select s1:METRICS,pv:ASN,e0,e1,e2:ASN,t:PATH,s2:METRICS; downscan( *s1, *pv,cons( *e0,cons( *e1,cons( *e2,t))), *s2)/-5000.
+
+(* 攻撃者Aが使える公開チャネル。net_a_r1: AからR1への入力で、(prefix,update(PATH))または(prefix,withdraw)。
+   net_o_a: OがAへ公開するbaseの初期広告。probe・settle: 宛先inside(prefix)を指定して、転送の観測・静止検査を始める要求。 *)
+free net_a_r1: channel.
+free net_o_a: channel.
+free probe: channel.
+free settle: channel.
+
+(* 状態セル: AS・prefix・隣接ASごとの非公開チャネルに値を1つ保持する。入力で取り出してから出力で戻すまで、同じセルを使う他の処理は待つ。 *)
+(* ribs(AS,prefix): Loc-RIB。選択経路と観測用の更新履歴を保持する。 *)
+fun ribs(ASN,PREFIX): channel [private].
+(* adjin(受信AS,prefix,送信元): Adj-RIB-In。候補経路・処理済みの広告・更新済みフラグを保持する。 *)
+fun adjin(ASN,PREFIX,ASN): channel [private].
+(* want(送信AS,prefix,宛先AS): 広告予定。最新の広告・印・更新済みフラグ・元の経路を保持する。 *)
+fun want(ASN,PREFIX,ASN): channel [private].
+(* lidle(送信AS,prefix,受信AS): 空いている回線。前回配送した広告と、回線の観測用の初回条件を保持する。 *)
+fun lidle(ASN,PREFIX,ASN): channel [private].
+(* lbusy(送信AS,prefix,受信AS): 使用中の回線。配送中の広告と印を1通だけ保持する。 *)
+fun lbusy(ASN,PREFIX,ASN): channel [private].
+
+(* AS内部の処理の間で引数を渡す非公開チャネル。
+   sessions_in(me)・sessions_out(me): meが受信・送信するセッションの(相手AS,prefix)を、初期化処理からreceive・transmitへ渡す。
+   scan・val・apply・stored・choose・pre・adv・advw: BGP処理の各段階の間で引数を渡す。 *)
+fun sessions_in(ASN): channel [private].
+fun sessions_out(ASN): channel [private].
+fun scan(ASN): channel [private].
+fun val(ASN): channel [private].
+fun apply(ASN): channel [private].
+fun stored(ASN): channel [private].
+fun choose(ASN): channel [private].
+fun pre(ASN): channel [private].
+fun adv(ASN): channel [private].
+fun advw(ASN): channel [private].
+
+(* 観測用の非公開チャネル。prov: Aへ提供済みの経路の記録。packet・lookup: 転送の観測。sx・sin・sout・sfw・sfl: 静止検査。 *)
+free prov,packet,lookup,sx,sin,sout,sfw,sfl: channel [private].
+
+(* 証明探索で、攻撃者がチャネルを知るかを最優先に調べ、次に処理間チャネルの条件を状態セルの条件より先に調べるよう指定する。 *)
+select c:channel; attacker( *c )/9000.
+select me:ASN,x:bitstring; mess(scan( *me), *x)/5000.
+select me:ASN,x:bitstring; mess(apply( *me), *x)/5000.
+select me:ASN,x:bitstring; mess(val( *me), *x)/5000.
+select me:ASN,x:bitstring; mess(stored( *me), *x)/5000.
+select me:ASN,x:bitstring; mess(choose( *me), *x)/5000.
+select me:ASN,x:bitstring; mess(pre( *me), *x)/5000.
+select me:ASN,x:bitstring; mess(adv( *me), *x)/5000.
+select me:ASN,x:bitstring; mess(advw( *me), *x)/5000.
+select x:bitstring; mess(packet, *x)/5000.
+select x:bitstring; mess(lookup, *x)/5000.
+select x:bitstring; mess(sfl, *x)/5000.
+select x:bitstring; mess(sx, *x)/5000.
+select x:bitstring; mess(sin, *x)/5000.
+select x:bitstring; mess(sout, *x)/5000.
+select x:bitstring; mess(sfw, *x)/5000.
+
+(* イベントは記録だけに使い、処理の分岐には使わない。 *)
+
+(* 以下はクエリで参照するイベント。 *)
+(* Provided(提供元,prefix,PATH): OからAに経路を提供した。 *)
+event Provided(ASN,PREFIX,PATH).
+(* AttackAccepted(受信AS,prefix,末尾がOか): Aからの経路を受理した。true: 起点がO、false: 起点がO以外。 *)
+event AttackAccepted(ASN,PREFIX,bool).
+(* SubprefixAccepted(受信AS,prefix,base以外か): Aからの経路を受理した。true: prefixがsubprefix、false: base。 *)
+event SubprefixAccepted(ASN,PREFIX,bool).
+(* AcceptedPath(受信AS,prefix,PATH): Aから受理したPATHを記録した。 *)
+event AcceptedPath(ASN,PREFIX,PATH).
+(* LeakAccepted(受信AS,prefix,元PATH): リーク一致ラベル付き経路を受理した。元PATHは先頭のAを除いた部分。 *)
+event LeakAccepted(ASN,PREFIX,PATH).
+(* OriginSelected(AS,prefix,初回条件): A由来で起点がO以外の経路を選択した。 *)
+event OriginSelected(ASN,PREFIX,bool).
+(* ForgedSelected(AS,prefix,初回条件): A由来で起点がOの経路を選択した。偽造とリークの両方を含む。 *)
+event ForgedSelected(ASN,PREFIX,bool).
+(* SubprefixSelected(AS,prefix,初回条件): A由来のsubprefixの経路を選択した。 *)
+event SubprefixSelected(ASN,PREFIX,bool).
+(* LeakSelected(AS,prefix,初回条件): リーク一致ラベル付き経路を選択した。 *)
+event LeakSelected(ASN,PREFIX,bool).
+(* Hijacked(AS,prefix): O由来の正常経路からA由来経路への切替条件が成立した。 *)
+event Hijacked(ASN,PREFIX).
+event HijackedVia(ASN,PREFIX,WIRE).
+(* Outcome(宛先,結果,最後の印,全てO由来か,認定): 転送の観測が終了した。 *)
+event Outcome(DEST,RESULT,MARK,bool,CERT).
+(* OriginIntercepted(宛先,認定): 起点がO以外のA由来経路を使い、データがAに届いた。 *)
+event OriginIntercepted(DEST,CERT).
+(* ForgedIntercepted(宛先,認定): 起点がOのA由来経路を使い、データがAに届いた。 *)
+event ForgedIntercepted(DEST,CERT).
+event ForgedVia(DEST,WIRE,CERT).
+(* SubprefixIntercepted(宛先,prefix,認定): A由来のsubprefixの経路を使い、データがAに届いた。prefixは最後のホップで使ったもの。 *)
+event SubprefixIntercepted(DEST,PREFIX,CERT).
+(* LeakIntercepted(宛先,認定): リーク一致ラベル付き経路を使い、データがAに届いた。 *)
+event LeakIntercepted(DEST,CERT).
+(* Diverted(宛先): 正常経路の途中で切替・詳細経路による迂回が起こり、データがAに届いた。 *)
+event Diverted(DEST).
+(* Settled(宛先,結果,A用セル状態,R2のPATH): 静止検査で集めた経路表での転送評価が終了した。 *)
+event Settled(DEST,RESULT,AST,PATH).
+
+(* 以下は実行例を追うための記録用イベントで、クエリでは参照しない。 *)
+(* ARequest(prefix,要求): Aから公開入力に要求が届いた。 *)
+event ARequest(PREFIX,WIRE).
+(* AInput(prefix,要求): Aの要求を回線へ投入した。 *)
+event AInput(PREFIX,WIRE).
+(* Received(受信AS,送信元,prefix,広告,印): 配送中の広告を受信した。 *)
+event Received(ASN,ASN,PREFIX,WIRE,MARK).
+(* WithdrawProcessed(受信AS,送信元,prefix): 内部の撤回no_adを処理した。 *)
+event WithdrawProcessed(ASN,ASN,PREFIX).
+(* Validation(受信AS,送信元,prefix,ROV結果,ASPA結果): 経路の検証結果を記録した。 *)
+event Validation(ASN,ASN,PREFIX,STATUS,STATUS).
+(* Learned(受信AS,送信元,prefix,PATH,印): 検証を通った経路を受理した。 *)
+event Learned(ASN,ASN,PREFIX,PATH,MARK).
+(* Selected(AS,prefix,経路): 全候補を比較してLoc-RIBに保存する経路を決めた。 *)
+event Selected(ASN,PREFIX,ROUTE).
+(* Advertised(送信AS,宛先AS,prefix,広告,印): 更新した広告・撤回を回線へ投入した。 *)
+event Advertised(ASN,ASN,PREFIX,WIRE,MARK).
+(* Forwarded(AS,宛先,prefix,次ホップ,印): 選択経路を使ってデータを次のASへ転送した。 *)
+event Forwarded(ASN,DEST,PREFIX,ASN,MARK).
+
+(* 正常AS（AS1・AS2・AS3・R1・R2）に共通のBGP処理。各処理はASを引数meに取り、me専用の内部チャネルでつながる。
+   広告は、receive・check_path・validateで受信・検証し、begin_update・store_adj_rib_inでAdj-RIB-Inを更新し、
+   select_bestで経路を選択し、plan_adverts・write_advertでLoc-RIBと広告候補を更新する。transmitはこれとは別に動き、広告候補を回線へ送る。
+   各処理は複製され、別のセッション・prefixの広告を並行に処理する。同じAS・同じprefixの更新は、
+   begin_updateがribs(me,p)を取り出してからplan_advertsが書き戻すまで1件ずつ行う。
+   1本の回線は広告を1通ずつ運び、store_adj_rib_inが回線を空けるまで次の広告は送れない。 *)
+
+(* observe_selection: 選択経路rの由来を調べ、観測用のイベントを出す。select_bestから呼ばれ、BGPの処理と並行に動く。
+   状態は読み書きしない。dirは初回更新の観測条件が成立したか。 *)
+let observe_selection(me:ASN,p:PREFIX,r:ROUTE,h:HIST) =
+ event Selected(me,p,r);
+ let route(f:ASN,path:PATH,origin:ASN,rank:nat,length:nat,mark(k:KIND,rd:bool))=r in
+ let via(en:ASN,tagged(ew:WIRE,fromo:bool),matched:bool)=k in
+ let dir=(rd && h=h_first) in
+   ((if fromo=false then event OriginSelected(me,p,dir)) |
+    (if fromo=true then event ForgedSelected(me,p,dir)) |
+    (if p<>base then event SubprefixSelected(me,p,dir)) |
+    (if matched=true then event LeakSelected(me,p,dir)) |
+    (let h_switch(oldr:ROUTE)=h in event Hijacked(me,p); event HijackedVia(me,p,ew))).
+
+(* receive: 回線から広告を受け取り、種類で振り分ける。
+   入力: sessions_in(me)の(from,p)。セッション・prefixごとに何度でも起動する。
+   状態: lbusy(from,p,me)から広告wと印mを取り出す。回線はstore_adj_rib_inが空ける。
+   次: 先頭ASが送信元と一致し自ASでないUPDATEはscan(me)へ、撤回とそれ以外のUPDATEは候補なしとしてapply(me)へ送る。 *)
+let receive(me:ASN) =
+ !in(sessions_in(me),(from:ASN,p:PREFIX));
+ in(lbusy(from,p,me),(w:WIRE,m:MARK));
+ event Received(me,from,p,w,m);
+ if w=no_ad then (event WithdrawProcessed(me,from,p); out(apply(me),(from,p,absent,m,w)))
+ else
+   let update(path:PATH)=w in
+   let cons(first:ASN,tail:PATH)=path in
+     (if first=from && first<>me then
+        out(scan(me),(from,p,path,tail,first,m))
+      else out(apply(me),(from,p,absent,m,w)))
+   else out(apply(me),(from,p,absent,m,w)).
+
+(* check_path: AS_PATHを端まで走査し、ループ検査とASPA検証を行う。
+   入力: scan(me)の(from,p,PATH全体path,先頭を除いた残りtail,先頭AS first,m)。状態は読み書きしない。
+   次: 3つの枝は並行に動き、PATHの形に応じて1つだけが進む。
+       tailに自ASを含む場合と、自ASが現れる前にリストでない値で終わる場合は、候補なしとしてapply(me)へ送る。
+       自ASを含まないリストなら、PATH長n・末尾AS last・ASPA結果をval(me)へ送る。
+       ASPAはcheck_aspa(me)がtrueのときだけ行い、送信元がproviderなら下流検証、それ以外なら上流検証を使う。 *)
+let check_path(me:ASN) =
+ !in(scan(me),(from:ASN,p:PREFIX,path:PATH,tail:PATH,first:ASN,m:MARK));
+ ( (let k:nat suchthat loops(me,tail,k) in out(apply(me),(from,p,absent,m,update(path))))
+ | (if malformed(me,tail) then
+      (* 自ASを通らず不正な末尾に達した。候補を消去し、通常の更新処理で回線を解放する。 *)
+      out(apply(me),(from,p,absent,m,update(path))))
+ | (let n:nat,last:ASN suchthat walk(me,first,tail,n,last) in
+    let rel=relation(me,from) in
+    if check_aspa(me)=true then
+      (if rel=provider then
+         (let s:METRICS suchthat downscan(metrics(1,1,1,0,0),first,tail,s) in
+          out(val(me),(from,p,path,last,n,aspa_down(s),m)))
+       else
+         (let u:UP suchthat upscan(upst(true,true),first,tail,u) in
+          out(val(me),(from,p,path,last,n,aspa_up(u),m))))
+    else out(val(me),(from,p,path,last,n,unchecked,m))) ).
+
+(* validate: ROVを行い、ROVとASPAのどちらもinvalidでなければ受理する。ROVはcheck_rov(me)がtrueのときだけ行う。
+   入力: val(me)の(from,p,path,末尾AS last,PATH長length,ASPA結果av,m)。状態は読み書きしない。
+   次: 受理ならroute(送信元,PATH,起点,優先度,PATH長,印)を、不受理ならabsentを、新候補としてapply(me)へ送る。
+   送信元がAなら、由来viaに末尾ASがOかどうかをtaggedで記録し、受理を示すイベントを出す。 *)
+let validate(me:ASN) =
+ !in(val(me),(from:ASN,p:PREFIX,path:PATH,last:ASN,length:nat,av:STATUS,m:MARK));
+ let rel=relation(me,from) in
+ let rv=(if check_rov(me)=true then rov(p,last) else unchecked) in
+ event Validation(me,from,p,rv,av);
+ if rv<>invalid && av<>invalid then
+   (event Learned(me,from,p,path,m);
+    if from=a then
+      (let mark(via(en:ASN,ew:WIRE,matched:bool),dd:bool)=m in
+       let accepted=route(from,path,last,pref(rel),length,mark(via(en,tagged(ew,last=o),matched),dd)) in
+       let cons(hd:ASN,tailp:PATH)=path in
+       event AttackAccepted(me,p,last=o); event SubprefixAccepted(me,p,p<>base); event AcceptedPath(me,p,path);
+       if matched=true then
+         (event LeakAccepted(me,p,tailp); out(apply(me),(from,p,accepted,m,update(path))))
+       else out(apply(me),(from,p,accepted,m,update(path))))
+    else out(apply(me),(from,p,route(from,path,last,pref(rel),length,m),m,update(path))))
+ else out(apply(me),(from,p,absent,m,update(path))).
+
+(* begin_update: Loc-RIBと送信元の候補セルを取り出して、Adj-RIB-Inの更新を始める。
+   入力: apply(me)の(from,p,新候補cand,m,受信した広告w)。candは不受理・撤回ならabsent。
+   状態: ribs(me,p)を取り出す。plan_advertsが書き戻すまで、同じAS・同じprefixの次の更新はここで待つ。
+         adjin(me,p,from)を取り出す。新しい値はstore_adj_rib_inが書く。
+   次: stored(me)へ送る。
+   観測用の履歴h2は初回・切替の観測条件で、条件外なら候補の初回条件だけをfalseにして保存する。 *)
+let begin_update(me:ASN) =
+ !in(apply(me),(from:ASN,p:PREFIX,cand:ROUTE,m:MARK,w:WIRE));
+ in(ribs(me,p),(old:ROUTE,h:HIST));
+ in(adjin(me,p,from),(previous:ROUTE,pwire:WIRE,pw:bool));
+ let mark(mk:KIND,md:bool)=m in
+ let h2=(if md=true && pw=false then
+           (if h=h_none then h_first
+            else if h=h_first && plain(old)=true && from<>from_of(old) && entered_at(mk,me)=true then h_try(old)
+            else h_later)
+         else h_later) in
+ let kept=(if h2=h_later then dull(cand) else cand) in
+ out(stored(me),(p,from,kept,w,h2)).
+
+(* store_adj_rib_in: 新候補を保存し、受信に使った回線を空ける。
+   入力: stored(me)の(p,from,保存する候補kept,w,h)。
+   状態: adjin(me,p,from)に(kept,w,更新済み)を書き、lidle(from,p,me)に(w,false)を書いて回線を空ける。ribs(me,p)は保持したまま。
+   次: 比較する隣接ASの一覧in_neighbors(me)をchoose(me)へ渡す。3つの出力は並行に行う。 *)
+let store_adj_rib_in(me:ASN) =
+ !in(stored(me),(p:PREFIX,from:ASN,kept:ROUTE,w:WIRE,h:HIST));
+ (out(adjin(me,p,from),(kept,w,true)) |
+  out(lidle(from,p,me),(w,false)) |
+  out(choose(me),(p,from,kept,in_neighbors(me),absent,h))).
+
+(* select_best: 全隣接ASの候補をin_neighbors(me)の順に1つずつbest_ofで比較する。
+   入力: choose(me)の(p,from,今回の新候補kept,未比較の隣接AS left,ここまでの最良経路best,h)。
+   状態: 今回の送信元以外のadjin(me,p,n)を取り出してすぐ戻す。今回の送信元の候補にはkeptを使う。
+   次: 未比較が残ればchoose(me)へ戻り、全て比較したら選択経路をadv(me)へ送る。切替の観測中だけpre(me)を経由する。 *)
+let select_best(me:ASN) =
+ !in(choose(me),(p:PREFIX,from:ASN,kept:ROUTE,left:NBRS,best:ROUTE,h:HIST));
+ let nb(n:ASN,tail:NBRS)=left in
+   (if n=from then out(choose(me),(p,from,kept,tail,best_of(best,kept),h))
+    else
+      in(adjin(me,p,n),(r:ROUTE,rw:WIRE,w:bool));
+      (out(adjin(me,p,n),(r,rw,w)) |
+
+       (* 観測用の条件として、初回の観測では他の候補セルが未更新であることを、
+          切替の観測では旧選択経路のセルが旧経路のまま更新済みで、それ以外のセルが未更新であることを確かめる。 *)
+       (let h2=(let h_try(oldr:ROUTE)=h in
+                  (if n=from_of(oldr) then (if r=oldr && w=true then h else h_later)
+                   else if w=false then h else h_later)
+                else if w=false then h else h_later) in
+        out(choose(me),(p,from,kept,tail,best_of(best,r),h2)))))
+ else
+   (* 切替の確認中に新候補が最良になった場合、観測用の履歴を切替条件成立h_switchにする。 *)
+   (let h3=(let h_try(oldr:ROUTE)=h in
+              (if best=kept && kept<>absent then h_switch(oldr) else h_later)
+            else h) in
+    (observe_selection(me,p,best,h3) |
+     (let h_switch(oldr2:ROUTE)=h3 in out(pre(me),(p,best,h3,out_neighbors(me)))
+      else out(adv(me),(p,best,h3,out_neighbors(me)))))).
+
+(* observe_switch: 切替の観測条件を確かめる観測用の処理。選択経路bestは変えない。
+   旧経路の広告を各隣接ASが初回経路として反映済みか、未広告なら隣接ASの候補セルが未更新かを調べる。
+   入力: pre(me)の(p,best,h,未確認の宛先peers)。
+   状態: 宛先ごとに、隣接ASの候補セルadjin(to,p,me)とwant(me,p,to)を取り出してすぐ戻す。この間もribs(me,p)は保持したまま。
+   次: 未確認が残ればpre(me)へ戻り、全て確認したらadv(me)へ送る。条件外でも処理は続け、履歴をh_laterにする。 *)
+let observe_switch(me:ASN) =
+ !in(pre(me),(p:PREFIX,best:ROUTE,h:HIST,peers:NBRS));
+ let nb(to:ASN,tail:NBRS)=peers in
+   (in(adjin(to,p,me),(nr:ROUTE,nw:WIRE,nx:bool));
+    (out(adjin(to,p,me),(nr,nw,nx)) |
+     (in(want(me,p,to),(cw:WIRE,cm:MARK,cx:bool,cs:ROUTE));
+      (out(want(me,p,to),(cw,cm,cx,cs)) |
+       (let h_switch(oldr:ROUTE)=h in
+          (let seen=(if cw=no_ad then nx=false else (nx=true && nw=cw && plain(nr)=true)) in
+           let h2=(if cx=true && cs=oldr && cm=mark(original,true) && seen=true then h else h_later) in
+           out(pre(me),(p,best,h2,tail)))
+        else out(pre(me),(p,best,h,tail)))))))
+ else out(adv(me),(p,best,h,out_neighbors(me))).
+
+(* plan_adverts: 宛先ごとに広告候補の更新を進め、最後にLoc-RIBを書き戻す。
+   入力: adv(me)の(p,選択経路best,h,未処理の宛先peers)。最初のpeersはout_neighbors(me)。
+   状態: 宛先toのwant(me,p,to)を取り出す。新しい値はwrite_advertが書く。全宛先の後、ribs(me,p)に(best,h)を書き戻す。
+   次: 宛先が残ればadvw(me)へ送る。書き戻した後は、同じAS・同じprefixの次の更新が始められる。 *)
+let plan_adverts(me:ASN) =
+ !in(adv(me),(p:PREFIX,best:ROUTE,h:HIST,peers:NBRS));
+ let nb(to:ASN,tail:NBRS)=peers in
+   (in(want(me,p,to),(cw:WIRE,cm:MARK,cx:bool,cs:ROUTE));
+
+    (* 観測用の条件として、初回なら広告予定セルが未更新か、切替なら旧経路の初回広告を保持しているかを確かめ、条件外なら履歴をh_laterにする。 *)
+    let h2=(let h_switch(oldr:ROUTE)=h in
+              (if cx=true && cs=oldr && cm=mark(original,true) then h else h_later)
+            else if cx=false then h else h_later) in
+    out(advw(me),(p,to,best,h2,tail)))
+ else out(ribs(me,p),(best,h)).
+
+(* write_advert: 宛先toへの広告候補を書く。未送信の古い候補は上書きする。
+   入力: advw(me)の(p,to,best,h,残りの宛先tail)。
+   状態: want(me,p,to)に(輸出規則export_wireで作った広告,印,更新済み,元の経路best)を書く。
+   次: 書き込みと並行して、次の宛先へ進むためadv(me)へ戻る。 *)
+let write_advert(me:ASN) =
+ !in(advw(me),(p:PREFIX,to:ASN,best:ROUTE,h:HIST,tail:NBRS));
+ (out(want(me,p,to),(export_wire(me,to,best),out_mark(best,h),true,best)) |
+  out(adv(me),(p,best,h,tail))).
+
+(* transmit: 回線が空いたら、広告候補を回線へ送る。受信から広告候補更新までの処理とは並行に動く。
+   入力: sessions_out(me)の(to,p)。セッション・prefixごとに何度でも起動する。
+   状態: lidle(me,p,to)を取り出す（使用中なら空くまで待つ）。want(me,p,to)を取り出してすぐ戻す。
+         候補wが前回配送値lastと同じならlidleを戻して終わり、違えばlbusy(me,p,to)に(w,印)を置く。
+   次: 宛先のreceive(to)が受信する。未送信の中間の広告候補は省略され得る。 *)
+let transmit(me:ASN) =
+ !in(sessions_out(me),(to:ASN,p:PREFIX));
+ in(lidle(me,p,to),(last:WIRE,v:bool));
+ in(want(me,p,to),(w:WIRE,m:MARK,x:bool,src:ROUTE));
+ (out(want(me,p,to),(w,m,x,src)) |
+  (if w=last then out(lidle(me,p,to),(last,v))
+   else
+     let mark(k:KIND,d:bool)=m in
+     (* 回線と経路の両方に初回条件が残っている場合だけ、送信する印の初回条件をtrueにする。 *)
+     let m2=mark(k,d && v) in
+     event Advertised(me,to,p,w,m2);
+     out(lbusy(me,p,to),(w,m2)))).
+
+(* transit_as(me): 正常AS 1台分のBGP処理。10個の処理が並行に動き、me専用の内部チャネルと状態セルでつながる。
+   ASごとの違いは、relation・in_neighbors・out_neighbors・check_rov・check_aspaの表で決まる。 *)
+let transit_as(me:ASN) =
+   receive(me)              (* 広告の受信 *)
+ | check_path(me)           (* AS_PATHの走査・ループ検査・ASPA検証 *)
+ | validate(me)             (* ROV検証・受理判定 *)
+ | begin_update(me)         (* Loc-RIBと候補セルの取り出し *)
+ | store_adj_rib_in(me)     (* 候補の保存・回線の解放 *)
+ | select_best(me)          (* 経路選択 *)
+ | observe_switch(me)       (* 切替の観測条件の確認 *)
+ | plan_adverts(me)         (* 宛先の巡回・Loc-RIBの書き戻し *)
+ | write_advert(me)         (* 広告候補の書き込み *)
+ | transmit(me).            (* 広告の送信 *)
+
+(* R1にある、Aからの受付口。Aの操作はProVerifの攻撃者が公開チャネルを通じて行い、prefix・PATH・撤回・要求回数を自由に選べる。 *)
+
+(* border_enqueue: A→R1の回線が空くまで待ち、広告を回線に置く。
+   入力: prefix p・元の要求w・回線に置く値lw・リーク一致ラベルmatched。
+   状態: lidle(a,p,r1)を取り出し、lbusy(a,p,r1)に(lw,印)を置く。
+   次: receive(r1)が受信し、以後は他の隣接ASからの広告と同じ処理を通る。
+   観測用の印mark(via(r1,lw,matched),v)は、Aの広告が最初に入るAS・広告内容・リーク一致ラベルを記録する。 *)
+let border_enqueue(p:PREFIX,w:WIRE,lw:WIRE,matched:bool) =
+ in(lidle(a,p,r1),(last:WIRE,v:bool));
+ event AInput(p,w);
+ out(lbusy(a,p,r1),(lw,mark(via(r1,lw,matched),v))).
+
+(* border_accept: Aの要求を繰り返し受け付ける。
+   入力: net_a_r1の(prefix,withdraw)または(prefix,update(PATH))。状態は読み書きしない。
+   次: withdrawは内部表現no_adに変換し、updateはそのままborder_enqueueへ渡す。それ以外の値は捨てる。
+       状態セルのないprefixへの要求は、回線のセルがないので先へ進まない。 *)
+let border_accept =
+ !in(net_a_r1,(p:PREFIX,w:WIRE));
+ event ARequest(p,w);
+   (if w=withdraw then border_enqueue(p,w,no_ad,false)
+    else let update(path:PATH)=w in border_enqueue(p,w,w,false)).
+
+(* border_accept_labelled: Aへ提供済みのPATHの先頭にAを付けた広告のうち、Aの輸出規則に反するものを、
+   観測用のリーク一致ラベルmatched=trueを付けて受け付ける。
+   入力: net_a_r1の(prefix,update(Aで始まるPATH))。状態: provの提供済み経路と照合する。
+   次: border_acceptと同じ広告をborder_enqueueへ渡す。同じ広告はborder_acceptからラベルなしでも入り得る。 *)
+let border_accept_labelled =
+ !in(net_a_r1,(p:PREFIX,w:WIRE));
+ event ARequest(p,w);
+ let update(cons(=a,tailp:PATH))=w in
+ in(prov,(pf:ASN,=p,=tailp));
+ if relation(a,pf)<>customer && relation(a,r1)<>customer then
+ border_enqueue(p,w,w,true).
+
+(* r1_as: R1。正常ASのBGP処理に加えて、Aからの公開入力を受け付ける。R1からAへは広告しない。 *)
+let r1_as =
+   transit_as(r1)
+ | border_accept
+ | border_accept_labelled.
+
+(* r2_as: R2。正常ASのBGP処理だけを行う。隣接ASはproviderのR1だけで、受信元へは返さないため、R1への広告候補は常にno_adになる。 *)
+let r2_as =
+   transit_as(r2).
+
+(* origin_as: 起点O。baseの初期広告[O]をO→AS1の回線に置き、同じ経路をnet_o_aでAへ1回公開する。
+   受信・経路選択・再広告とsubprefixの広告は行わない。印はmark(original,true)。
+   観測用に、Providedイベントを出し、provに提供済み経路を何度でも読める形で記録する。 *)
+let origin_as =
+   out(lbusy(o,base,as1),(update(cons(o,nil_path)),mark(original,true)))
+ | (event Provided(o,base,cons(o,nil_path));
+    (out(net_o_a,(base,update(cons(o,nil_path)))) | !out(prov,(o,base,cons(o,nil_path))))).
+
+(* 経路変化中の転送を観測する観測用プロセス。R2から宛先へ、その時点のLoc-RIBを1ホップずつ引いてデータの行き先を調べる。
+   Loc-RIBは取り出してすぐ戻すので値は変えないが、その間、同じセルを使うBGPの処理は待つ。 *)
+
+(* probe_start: probeで宛先d=inside(prefix)を受け取るたびに、R2からの観測を始める。
+   次: packetへ、現在AS=R2・最初のホップ・認定なしの初期値を渡す。 *)
+let probe_start =
+ !in(probe,d:DEST);
+ let inside(hp:PREFIX)=d in
+   out(packet,(r2,d,true,mark(original,true),true,c_none,nil_path,base)).
+
+(* forward_hop: 選択経路rで1ホップ進む。forward_lookupから呼ばれる。
+   me: 現在AS、d: 宛先、first: 最初のホップか、prev: 前ホップで使った経路の印、clean: ここまで全てO由来の経路か、
+   cert: 転送の認定、expect: 前ホップから期待されたPATH、p: 使用prefix、h: 更新履歴、ok: 初回観測に使えるか、
+   alt: 期待したbase経路からsubprefixへ切り替わった条件を満たすか、same: 前ホップと同じprefixを使うか。
+   次: 経路があれば次ホップをpacketへ送り、なければOutcome(no_path)で終わる。 *)
+let forward_hop(me:ASN,d:DEST,first:bool,prev:MARK,clean:bool,cert:CERT,expect:PATH,p:PREFIX,r:ROUTE,h:HIST,ok:bool,alt:bool,same:bool) =
+ let route(next:ASN,path:PATH,origin:ASN,rank:nat,length:nat,mark(k:KIND,rd:bool))=r in
+   (let cons(head:ASN,rest:PATH)=path in
+    let mark(pk:KIND,pd:bool)=prev in
+    let fresh=(rd && h=h_first) in
+    (* 初回経路の整合が続けば認定を維持し、旧経路からの切替やsubprefixへの切替があれば迂回の認定c_divに変える。 *)
+    let c2=(if ok=false then c_none
+            else if first=true then (if fresh=true then c_direct else c_none)
+            else if cert=c_none then c_none
+            else if fresh=true && path=expect && pk=k && same=true then cert
+            else if cert=c_direct && pk=original && (alt=true || old_matches(h,expect)=true) then c_div
+            else c_none) in
+    event Forwarded(me,d,p,next,mark(k,rd));
+    out(packet,(next,d,false,mark(k,rd),clean && k=original,c2,rest,p)))
+ else event Outcome(d,no_path,prev,clean,(if ok=true then cert else c_none)).
+
+(* forward_step: データが現在ASに着いたときの判定。
+   入力: packetの(現在AS me,d,first,prev,clean,cert,expect,前ホップの使用prefix lastp)。
+   次: OまたはAに着いたら、Outcomeと該当する観測イベントを出して終わる。途中のASなら、home(d)から経路を引くようlookupへ送る。 *)
+let forward_step =
+ !in(packet,(me:ASN,d:DEST,first:bool,prev:MARK,clean:bool,cert:CERT,expect:PATH,lastp:PREFIX));
+ if me=o then event Outcome(d,at_o,prev,clean,cert)
+ else if me=a then
+   (event Outcome(d,at_a,prev,clean,cert) |
+    (let mark(via(en:ASN,tagged(ew:WIRE,fromo:bool),matched:bool),pd:bool)=prev in
+     ((if fromo=false then event OriginIntercepted(d,cert)) |
+      (if fromo=true then (event ForgedIntercepted(d,cert); event ForgedVia(d,ew,cert))) |
+      (if lastp<>base then event SubprefixIntercepted(d,lastp,cert)) |
+      (if matched=true then event LeakIntercepted(d,cert)) |
+      (if cert=c_div then event Diverted(d)))))
+ else out(lookup,(me,d,first,prev,clean,cert,expect,lastp,home(d),true)).
+
+(* forward_lookup: 最長一致で経路を引く。home(d)のLoc-RIBに経路があればそれを使い、空ならbaseを使う。
+   入力: lookupの(me,d,first,prev,clean,cert,expect,lastp,調べるprefix q,ok)。
+         okは、空のため飛ばしたprefixのLoc-RIBが一度も更新されていないか。
+   状態: ribs(me,q)を取り出してすぐ戻す。認定c_directの確認中はribs(me,base)も読む。
+   次: 経路が決まればforward_hopで1ホップ進む。home(d)のLoc-RIBが空なら、baseについてlookupへ戻る。 *)
+let forward_lookup =
+ !in(lookup,(me:ASN,d:DEST,first:bool,prev:MARK,clean:bool,cert:CERT,expect:PATH,lastp:PREFIX,q:PREFIX,ok:bool));
+ in(ribs(me,q),(qr:ROUTE,qh:HIST));
+ (out(ribs(me,q),(qr,qh)) |
+  (if q=base then forward_hop(me,d,first,prev,clean,cert,expect,base,qr,qh,ok,false,lastp=base)
+   else if qr<>absent then
+     (if cert=c_direct && first=false then
+        in(ribs(me,base),(br:ROUTE,bh:HIST));
+        (out(ribs(me,base),(br,bh)) |
+         forward_hop(me,d,first,prev,clean,cert,expect,q,qr,qh,ok,first_matches(br,bh,expect),lastp=q))
+      else forward_hop(me,d,first,prev,clean,cert,expect,q,qr,qh,ok,false,lastp=q))
+   else out(lookup,(me,d,first,prev,clean,cert,expect,lastp,base,ok && qh=h_none)))).
+
+(* forwarding_observer: 転送の観測を行う3つの処理を並行に動かす。処理同士はpacket・lookupでつながる。 *)
+let forwarding_observer =
+   probe_start
+ | forward_step
+ | forward_lookup.
+
+(* 以下は静止検査だけで使う表。 *)
+(* TBL: 静止検査で集めた選択経路表。tbl: R1・R2・AS3・AS2・AS1の経路を順にまとめる。 *)
+type TBL.
+fun tbl(ROUTE,ROUTE,ROUTE,ROUTE,ROUTE): TBL [data].
+(* get_best(表,AS): 表から指定ASの選択経路を取り出す。 *)
+reduc forall x0,x1,x2,x3,x4:ROUTE; get_best(tbl(x0,x1,x2,x3,x4),r1)=x0;
+  forall x0,x1,x2,x3,x4:ROUTE; get_best(tbl(x0,x1,x2,x3,x4),r2)=x1;
+  forall x0,x1,x2,x3,x4:ROUTE; get_best(tbl(x0,x1,x2,x3,x4),as3)=x2;
+  forall x0,x1,x2,x3,x4:ROUTE; get_best(tbl(x0,x1,x2,x3,x4),as2)=x3;
+  forall x0,x1,x2,x3,x4:ROUTE; get_best(tbl(x0,x1,x2,x3,x4),as1)=x4.
+(* set_best(表,AS,経路): 指定ASの欄だけを更新した表を返す。 *)
+reduc forall x0,x1,x2,x3,x4,v:ROUTE; set_best(tbl(x0,x1,x2,x3,x4),r1,v)=tbl(v,x1,x2,x3,x4);
+  forall x0,x1,x2,x3,x4,v:ROUTE; set_best(tbl(x0,x1,x2,x3,x4),r2,v)=tbl(x0,v,x2,x3,x4);
+  forall x0,x1,x2,x3,x4,v:ROUTE; set_best(tbl(x0,x1,x2,x3,x4),as3,v)=tbl(x0,x1,v,x3,x4);
+  forall x0,x1,x2,x3,x4,v:ROUTE; set_best(tbl(x0,x1,x2,x3,x4),as2,v)=tbl(x0,x1,x2,v,x4);
+  forall x0,x1,x2,x3,x4,v:ROUTE; set_best(tbl(x0,x1,x2,x3,x4),as1,v)=tbl(x0,x1,x2,x3,v).
+
+(* OBL: 後で照合する受信済み広告の表。obl: AS1→R1、AS2→R1、AS3→R1、R2→R1、AS2→AS3、AS1→AS2の6セッションの広告を順にまとめる。 *)
+type OBL.
+fun obl(WIRE,WIRE,WIRE,WIRE,WIRE,WIRE): OBL [data].
+(* get_obl(表,送信元,受信先): 指定したセッションで保存した広告を取り出す。 *)
+reduc forall y0,y1,y2,y3,y4,y5:WIRE; get_obl(obl(y0,y1,y2,y3,y4,y5),as1,r1)=y0;
+  forall y0,y1,y2,y3,y4,y5:WIRE; get_obl(obl(y0,y1,y2,y3,y4,y5),as2,r1)=y1;
+  forall y0,y1,y2,y3,y4,y5:WIRE; get_obl(obl(y0,y1,y2,y3,y4,y5),as3,r1)=y2;
+  forall y0,y1,y2,y3,y4,y5:WIRE; get_obl(obl(y0,y1,y2,y3,y4,y5),r2,r1)=y3;
+  forall y0,y1,y2,y3,y4,y5:WIRE; get_obl(obl(y0,y1,y2,y3,y4,y5),as2,as3)=y4;
+  forall y0,y1,y2,y3,y4,y5:WIRE; get_obl(obl(y0,y1,y2,y3,y4,y5),as1,as2)=y5.
+(* set_obl(表,送信元,受信先,広告): 指定したセッションの欄だけを書き換えた表を返す。 *)
+reduc forall y0,y1,y2,y3,y4,y5,v:WIRE; set_obl(obl(y0,y1,y2,y3,y4,y5),as1,r1,v)=obl(v,y1,y2,y3,y4,y5);
+  forall y0,y1,y2,y3,y4,y5,v:WIRE; set_obl(obl(y0,y1,y2,y3,y4,y5),as2,r1,v)=obl(y0,v,y2,y3,y4,y5);
+  forall y0,y1,y2,y3,y4,y5,v:WIRE; set_obl(obl(y0,y1,y2,y3,y4,y5),as3,r1,v)=obl(y0,y1,v,y3,y4,y5);
+  forall y0,y1,y2,y3,y4,y5,v:WIRE; set_obl(obl(y0,y1,y2,y3,y4,y5),r2,r1,v)=obl(y0,y1,y2,v,y4,y5);
+  forall y0,y1,y2,y3,y4,y5,v:WIRE; set_obl(obl(y0,y1,y2,y3,y4,y5),as2,as3,v)=obl(y0,y1,y2,y3,v,y5);
+  forall y0,y1,y2,y3,y4,y5,v:WIRE; set_obl(obl(y0,y1,y2,y3,y4,y5),as1,as2,v)=obl(y0,y1,y2,y3,y4,v).
+(* visit_order: 静止検査でASを調べる順番R1→R2→AS3→AS2→AS1のリストを返す。 *)
+letfun visit_order() = nb(r1,nb(r2,nb(as3,nb(as2,nb(as1,no_nb))))).
+(* tbl0: 全ASの欄を未観測undetにした選択経路表を返す。 *)
+letfun tbl0() = tbl(undet,undet,undet,undet,undet).
+(* obl0: 全欄をno_adにした照合待ちの広告表を返す。 *)
+letfun obl0() = obl(no_ad,no_ad,no_ad,no_ad,no_ad,no_ad).
+
+
+(* PT: prefixごとの選択経路表の組。pt: baseの表と、宛先の最も詳細なprefix home(d)の表をまとめる。 *)
+type PT.
+fun pt(TBL,TBL): PT [data].
+(* get_pt・set_pt: baseなら1番目、それ以外なら2番目の表を読み書きする。pt0: 全欄が未観測の表の組を返す。 *)
+letfun get_pt(pts:PT,q:PREFIX) = let pt(x0:TBL,x1:TBL)=pts in if q=base then x0 else x1.
+letfun set_pt(pts:PT,q:PREFIX,v:TBL) = let pt(x0:TBL,x1:TBL)=pts in if q=base then pt(v,x1) else pt(x0,v).
+letfun pt0() = pt(tbl0(),tbl0()).
+
+(* 静止検査を行う観測用プロセス。AS・prefixごとに、回線が空で、配送済み・処理済み・広告予定の広告が一致し、
+   Loc-RIBが候補から計算した最良経路と一致することを確かめながら選択経路を集め、集めた経路表の上でR2からの転送結果を評価する。
+   条件を満たさないセルがあれば検査はそこで止まり、Settledイベントは出ない。
+   各セルは取り出してすぐ戻すので値は変えないが、その間、同じセルを使うBGPの処理は待つ。検査の途中でもBGPの処理は進み得る。
+   settle_startからsettle_nextへ進み、ASごとにsettle_check_in・settle_check_outを経てsettle_nextへ戻る。
+   これをbaseの次にhome(d)について繰り返し、最後にsettle_forwardとsettle_lookupを往復してSettledイベントを出す。 *)
+
+(* settle_start: settleで宛先d=inside(prefix)を受け取るたびに、静止検査を始める。
+   次: 最初のprefixをbaseとしてsxへ送る。 *)
+let settle_start =
+ !in(settle,d:DEST);
+ let inside(hp:PREFIX)=d in
+   out(sx,(d,base,visit_order(),tbl0(),obl0(),s_never,pt0())).
+
+(* settle_next: 次に調べるASを決める。
+   入力: sxの(d,調査中のprefix p,未調査のAS todo,選択経路表t,照合待ちの広告表ob,A用候補セルの状態st,調査済みprefixの表done)。
+   次: 未調査のASがあれば、その受信候補の調査をsinへ送る。全ASを調べたら、baseの次にhome(d)を同じ手順で調べる。home(d)がbaseなら省く。
+       全prefixを調べ終えたら、R2からの転送評価をsfwへ送る。 *)
+let settle_next =
+ !in(sx,(d:DEST,p:PREFIX,todo:NBRS,t:TBL,ob:OBL,st:AST,done:PT));
+ let nb(y:ASN,rest:NBRS)=todo in
+   out(sin,(d,p,rest,t,ob,st,done,y,in_neighbors(y),absent))
+ else
+   (if p=base && home(d)<>base then out(sx,(d,home(d),visit_order(),tbl0(),obl0(),st,set_pt(done,p,t)))
+    else out(sfw,(d,r2,true,set_pt(done,p,t),st,nil_path))).
+
+(* settle_check_in: AS yの受信候補を、送信元ごとに調べる。
+   入力: sinの(d,p,rest,t,ob,st,done,調査中のAS y,未調査の送信元left,候補から計算中の最良経路acc)。
+   状態: adjin(y,p,x)・lidle(x,p,y)・want(x,p,y)・ribs(y,p)を取り出してすぐ戻す。回線が使用中なら空くまで待つ。
+   条件: 配送済みの広告と処理済みの広告が一致し、送信元が正常ASなら広告予定の広告とも一致する。
+   次: 送信元が残ればsinへ戻る。全送信元の後、Loc-RIBがaccと一致すればsoutへ送る。条件を満たさなければ止まる。 *)
+let settle_check_in =
+ !in(sin,(d:DEST,p:PREFIX,rest:NBRS,t:TBL,ob:OBL,st:AST,done:PT,y:ASN,left:NBRS,acc:ROUTE));
+ let nb(x:ASN,tail:NBRS)=left in
+   (in(adjin(y,p,x),(r:ROUTE,w:WIRE,wr:bool));
+    (out(adjin(y,p,x),(r,w,wr)) |
+     (in(lidle(x,p,y),(lw:WIRE,lv:bool));
+      (out(lidle(x,p,y),(lw,lv)) |
+       (if lw=w then
+          (if x=o then out(sin,(d,p,rest,t,ob,st,done,y,tail,best_of(acc,r)))
+           else if x=a then
+
+             (* Aからの候補が残っていれば検査を止め、空で更新済みならA用候補セルの状態をs_clearedにする。 *)
+             (if r=absent then
+                (let st2=(if wr=false then st else s_cleared) in
+                 out(sin,(d,p,rest,t,ob,st2,done,y,tail,acc))))
+           else
+             in(want(x,p,y),(ww:WIRE,wm:MARK,wx:bool,ws:ROUTE));
+             (out(want(x,p,y),(ww,wm,wx,ws)) |
+              (if ww=w then
+                 (let bx=get_best(t,x) in
+                  (* 送信元の選択経路が未観測なら広告をOBLに保存し、観測済みなら輸出規則で作る広告と照合する。 *)
+                  if bx=undet then
+                    out(sin,(d,p,rest,t,set_obl(ob,x,y,w),st,done,y,tail,best_of(acc,r)))
+                  else if export_wire(x,y,bx)=w then
+                    out(sin,(d,p,rest,t,ob,st,done,y,tail,best_of(acc,r))))))))))))
+ else
+
+   (* 全受信候補から計算した最良経路accとLoc-RIBが一致するかを、Loc-RIBを戻してから調べる。 *)
+   (in(ribs(y,p),(b:ROUTE,h:HIST));
+    (out(ribs(y,p),(b,h)) |
+     (if b=acc then out(sout,(d,p,rest,t,ob,st,done,y,acc,out_neighbors(y)))))).
+
+(* settle_check_out: AS yの輸出広告を、観測済みの隣接ASが受信した広告（OBLに保存済み）と照合する。
+   入力: soutの(d,p,rest,t,ob,st,done,y,yの選択経路best,未照合の宛先left)。状態は読み書きしない。
+   次: 宛先が残ればsoutへ戻る。全宛先の後、yの選択経路をTBLへ保存してsxへ送る。一致しなければ止まる。 *)
+let settle_check_out =
+ !in(sout,(d:DEST,p:PREFIX,rest:NBRS,t:TBL,ob:OBL,st:AST,done:PT,y:ASN,best:ROUTE,left:NBRS));
+ let nb(z:ASN,tail:NBRS)=left in
+   (if get_best(t,z)=undet then out(sout,(d,p,rest,t,ob,st,done,y,best,tail))
+    else if export_wire(y,z,best)=get_obl(ob,y,z) then out(sout,(d,p,rest,t,ob,st,done,y,best,tail)))
+ else out(sx,(d,p,rest,set_best(t,y,best),ob,st,done)).
+
+(* settle_forward: 集めた経路表の上で、R2からのデータの行き先を1ホップずつ評価する。
+   入力: sfwの(d,現在AS me,最初のホップかfirst,経路表の組pts,st,R2が使ったPATH used)。状態は読み書きしない。
+   次: Oに着けばSettled(at_o)、Aに着けばSettled(at_a)、訪問済みのASに戻ればSettled(fwd_loop)で終わる。
+       それ以外なら、home(d)から経路を引くようsflへ送る。 *)
+let settle_forward =
+ !in(sfw,(d:DEST,me:ASN,first:bool,pts:PT,st:AST,used:PATH));
+ if me=o then event Settled(d,at_o,st,used)
+ else if me=a then event Settled(d,at_a,st,used)
+ else if get_best(get_pt(pts,base),me)=undet then event Settled(d,fwd_loop,st,used)
+ else out(sfl,(d,me,first,pts,st,used,home(d))).
+
+(* settle_lookup: 集めた経路表を最長一致で引く。home(d)の経路がなければbaseを使う。
+   入力: sflの(d,me,first,pts,st,used,調べるprefix q)。状態は読み書きしない。
+   次: 経路があれば、訪問済みの印としてbaseの表のmeの欄をundetにし、次ホップをsfwへ送る。なければSettled(no_path)で終わる。 *)
+let settle_lookup =
+ !in(sfl,(d:DEST,me:ASN,first:bool,pts:PT,st:AST,used:PATH,q:PREFIX));
+ let r=get_best(get_pt(pts,q),me) in
+ if q<>base && r=absent then out(sfl,(d,me,first,pts,st,used,base))
+ else
+   let route(next:ASN,path:PATH,origin:ASN,rank:nat,length:nat,m:MARK)=r in
+     out(sfw,(d,next,false,set_pt(pts,base,set_best(get_pt(pts,base),me,undet)),st,(if first=true then path else used)))
+   else event Settled(d,no_path,st,used).
+
+(* settle_observer: 静止検査を行う6つの処理を並行に動かす。処理同士はsx・sin・sout・sfw・sflでつながる。 *)
+let settle_observer =
+   settle_start
+ | settle_next
+ | settle_check_in
+ | settle_check_out
+ | settle_forward
+ | settle_lookup.
+
+(* 以下は、prefix 1つ分の状態セルを作る初期化処理。baseにも、生成した各subprefixにも使う。 *)
+
+(* init_rib: AS meのLoc-RIBを、経路なし・未更新で作る。 *)
+let init_rib(me:ASN,p:PREFIX) = out(ribs(me,p),(absent,h_none)).
+(* init_line: 回線x→yを、空き・前回配送no_ad・回線の初回条件ありで作る。 *)
+let init_line(x:ASN,y:ASN,p:PREFIX) = out(lidle(x,p,y),(no_ad,true)).
+(* init_in: 受信側yの状態として、xからの候補セルを経路なし・未更新で作り、セッション(x,p)をreceive(y)へ供給する。 *)
+let init_in(x:ASN,y:ASN,p:PREFIX) =
+ out(adjin(y,p,x),(absent,no_ad,false)) | (!out(sessions_in(y),(x,p))).
+(* init_out: 送信側xの状態として、yへの広告予定セルを広告なし・未更新で作り、セッション(y,p)をtransmit(x)へ供給する。 *)
+let init_out(x:ASN,y:ASN,p:PREFIX) =
+ out(want(x,p,y),(no_ad,mark(original,false),false,absent)) | (!out(sessions_out(x),(y,p))).
+(* init_session: 正常AS同士の片方向セッションx→yについて、回線・受信側・送信側の状態をまとめて作る。 *)
+let init_session(x:ASN,y:ASN,p:PREFIX) =
+ init_line(x,y,p) | init_in(x,y,p) | init_out(x,y,p).
+(* init_prefix: prefix pについて、O→AS1の回線を除く全ての状態を作る。
+   OとAは広告予定セルも送信処理も持たないので、O→AS1とA→R1は受信側だけを作り、A→R1の回線は空きで始める。
+   O→AS1の回線は、baseではorigin_asが初期広告を置き、subprefixではprocessが空きで作る。 *)
+let init_prefix(p:PREFIX) =
+   init_in(o,as1,p) | init_line(a,r1,p) | init_in(a,r1,p)
+ | init_rib(as1,p) | init_rib(as2,p) | init_rib(as3,p) | init_rib(r1,p) | init_rib(r2,p)
+ | init_session(as1,as2,p) | init_session(as1,r1,p)
+ | init_session(as2,as1,p) | init_session(as2,as3,p) | init_session(as2,r1,p)
+ | init_session(as3,as2,p) | init_session(as3,r1,p)
+ | init_session(r1,as1,p) | init_session(r1,as2,p) | init_session(r1,as3,p) | init_session(r1,r2,p)
+ | init_session(r2,r1,p).
+
+(* G1: Aからの経路が受理されるかを、初回更新などの履歴条件を付けずに調べる。 *)
+query me:ASN,p:PREFIX,b:bool,t:PATH,d:DEST,m:MARK,c:CERT;
+  (* Q1: Aから、起点がO以外の経路を受理するか。 *)
+  event(AttackAccepted(me,p,false));
+  (* Q2: Aから、起点がOの経路を受理するか。偽造とリークの両方を含む。 *)
+  event(AttackAccepted(me,p,true));
+  (* Q3: Aから、subprefixの経路を受理するか。 *)
+  event(SubprefixAccepted(me,p,true));
+  (* Q4: リーク一致ラベル付き経路を受理するか。 *)
+  event(LeakAccepted(me,p,t));
+
+  (* G2: 初回更新の条件を満たす選択・転送が起こるかを調べる。 *)
+  (* Q5: 起点がO以外のA由来経路を、初回更新の条件で選択するか。 *)
+  event(OriginSelected(me,p,true));
+  (* Q6: 起点がOのA由来経路を、初回更新の条件で選択するか。 *)
+  event(ForgedSelected(me,p,true));
+  (* Q7: A由来のsubprefixの経路を、初回更新の条件で選択するか。 *)
+  event(SubprefixSelected(me,p,true));
+  (* Q8: リーク一致ラベル付き経路を、初回更新の条件で選択するか。 *)
+  event(LeakSelected(me,p,true));
+  (* Q9: 起点がO以外のA由来経路を使い、初回経路の認定付きでR2のデータがAへ届くか。 *)
+  event(OriginIntercepted(d,c_direct));
+  (* Q10: 起点がOのA由来経路を使い、初回経路の認定付きでR2のデータがAへ届くか。 *)
+  event(ForgedIntercepted(d,c_direct));
+  (* Q11: A由来のsubprefixの経路を使い、初回経路の認定付きでR2のデータがAへ届くか。 *)
+  event(SubprefixIntercepted(d,p,c_direct));
+  (* Q12: リーク一致ラベル付き経路を使い、初回経路の認定付きでR2のデータがAへ届くか。 *)
+  event(LeakIntercepted(d,c_direct));
+
+  (* G3: 正常経路との競合で起こる切替・途中迂回を調べる。 *)
+  (* Q13: O由来の正常経路からA由来の経路へ切り替わるか。 *)
+  event(Hijacked(me,p));
+  (* Q14: R2が正常経路で送ったデータが、途中の切替・詳細経路で迂回してAへ届くか。 *)
+  event(Diverted(d));
+
+  (* G4: Oの初期広告由来の経路だけを使う転送を調べる。 *)
+  (* Q15: O由来の経路だけを使って、データがAへ届くか。 *)
+  event(Outcome(d,at_a,m,true,c));
+  (* Q16: O由来の経路だけを使い、初回経路の認定付きでデータがOへ届くか。 *)
+  event(Outcome(d,at_o,m,true,c_direct)).
+
+(* G5: 選択・到達・切替・迂回より前に、対応するA由来経路の受理があるかを、履歴条件を付けずに調べる。 *)
+query me:ASN,me2:ASN,pf:ASN,p:PREFIX,b:bool,d:DEST,c:CERT,f:bool,t:PATH,r:RESULT,u:PATH;
+  (* Q17: 起点がO以外のA由来経路の選択には、対応する受理が先行するか。 *)
+  event(OriginSelected(me,p,f)) ==> event(AttackAccepted(me2,p,false));
+  (* Q18: 起点がOのA由来経路の選択には、対応する受理が先行するか。 *)
+  event(ForgedSelected(me,p,f)) ==> event(AttackAccepted(me2,p,true));
+  (* Q19: A由来のsubprefixの経路の選択には、subprefixの経路の受理が先行するか。 *)
+  event(SubprefixSelected(me,p,f)) ==> event(SubprefixAccepted(me2,p,true));
+  (* Q20: リーク一致ラベル付き経路の選択には、ラベル付き経路の受理が先行するか。 *)
+  event(LeakSelected(me,p,f)) ==> event(LeakAccepted(me2,p,t));
+  (* Q21: 起点がO以外のA由来経路でデータがAへ届くには、対応する受理が先行するか。 *)
+  event(OriginIntercepted(d,c)) ==> event(AttackAccepted(me2,p,false));
+  (* Q22: 起点がOのA由来経路でデータがAへ届くには、対応する受理が先行するか。 *)
+  event(ForgedIntercepted(d,c)) ==> event(AttackAccepted(me2,p,true));
+  (* Q23: A由来のsubprefixの経路でデータがAへ届くには、subprefixの経路の受理が先行するか。 *)
+  event(SubprefixIntercepted(d,p,c)) ==> event(SubprefixAccepted(me2,p,true));
+  (* Q24: リーク一致ラベル付き経路でデータがAへ届くには、ラベル付き経路の受理が先行するか。 *)
+  event(LeakIntercepted(d,c)) ==> event(LeakAccepted(me2,p,t));
+  (* Q25: 正常経路からA由来経路への切替には、A由来経路の受理が先行するか。 *)
+  event(Hijacked(me,p)) ==> event(AttackAccepted(me2,p,b));
+  (* Q26: 正常経路の途中でAへ迂回するには、A由来経路の受理が先行するか。 *)
+  event(Diverted(d)) ==> event(AttackAccepted(me2,p,b));
+
+  (* G6: 提供済み経路との一致と、提供前にも作れる偽造経路を区別する。 *)
+  (* Q27: Aに提供される経路は、Oからの(base,[O])だけか。 *)
+  event(Provided(pf,p,t)) ==> pf=o && p=base && t=cons(o,nil_path);
+  (* Q28: リーク一致ラベル付き経路の受理には、同じprefix・PATHの提供が先行するか。 *)
+  event(LeakAccepted(me,p,t)) ==> event(Provided(pf,p,t));
+  (* Q29: 提供された経路の先頭にAを付けた経路の受理と、その経路の提供が、同じ実行で両方起こるか。 *)
+  event(AcceptedPath(me,p,cons(a,t))) && event(Provided(pf,p,t)) ==> false;
+  (* Q30: [A,O]の受理には、Oからの[O]の提供が先行するか。 *)
+  event(AcceptedPath(me,base,cons(a,cons(o,nil_path)))) ==> event(Provided(pf,base,cons(o,nil_path)));
+
+  (* G7: R1にAからの候補がない状態で静止検査が終わるとき、R2のデータが正常なPATHでOへ届くかを調べる。 *)
+  (* Q31: A用候補セルが未更新の静止検査が終わるなら、結果はOへの到達で、R2のPATHは[R1,AS2,AS1,O]か。 *)
+  event(Settled(d,r,s_never,u)) ==> r=at_o && u=cons(r1,cons(as2,cons(as1,cons(o,nil_path))));
+  (* Q32: A用候補セルが更新済みで空の静止検査が終わるなら、結果はOへの到達で、R2のPATHは[R1,AS2,AS1,O]か。 *)
+  event(Settled(d,r,s_cleared,u)) ==> r=at_o && u=cons(r1,cons(as2,cons(as1,cons(o,nil_path)))).
+
+(* X1・X2: 転送の観測が最長一致で経路を引くかを調べる。 *)
+query d:DEST,c:CERT,p:PREFIX,p2:PREFIX;
+  event(SubprefixIntercepted(inside(base),p,c)); (* X1: どのsubprefixにも属さない宛先inside(base)へのデータが、subprefixの経路でAへ届くか。 *)
+  event(SubprefixIntercepted(inside(p),p2,c)) ==> p=p2. (* X2: subprefixの経路でAへ届くとき、使った経路は宛先が属するsubprefixのものか。 *)
+(* X3: R1がAからPATH [A,A,A,A,A,AS1,O]の経路を受理するか。 *)
+query event(AcceptedPath(r1,base,cons(a,cons(a,cons(a,cons(a,cons(a,cons(as1,cons(o,nil_path))))))))).
+
+(* X4: R1がAから[A,AS2,AS1,O]を受理するか。 *)
+query event(AcceptedPath(r1,base,cons(a,cons(as2,cons(as1,cons(o,nil_path)))))).
+(* X5: R1がAから[A,AS1,O]を受理するか。 *)
+query event(AcceptedPath(r1,base,cons(a,cons(as1,cons(o,nil_path))))).
+(* X6: [A,AS2,AS1,O]に由来する経路で、初回経路の認定付きでR2のデータがAへ届くか。 *)
+query d:DEST; event(ForgedVia(d,update(cons(a,cons(as2,cons(as1,cons(o,nil_path))))),c_direct)).
+(* X7: あるASがO由来の正常経路から[A,AS2,AS1,O]に由来する経路へ切り替えるか。 *)
+query me:ASN; event(HijackedVia(me,base,update(cons(a,cons(as2,cons(as1,cons(o,nil_path))))))).
+
+(* G8: 初回経路の認定を条件にせず、R2のデータがAへ届くかを調べる。 *)
+query d:DEST,p:PREFIX,c:CERT;
+  (* Q33: 起点がO以外のA由来経路を使い、R2のデータがAへ届くか。 *)
+  event(OriginIntercepted(d,c));
+  (* Q35: A由来のsubprefixの経路を使い、R2のデータがAへ届くか。 *)
+  event(SubprefixIntercepted(d,p,c));
+  (* Q36: リーク一致ラベル付き経路を使い、R2のデータがAへ届くか。 *)
+  event(LeakIntercepted(d,c)).
+
+(* 7 ASの構成・初期化・観測用プロセスを並行に動かす。BGPの処理では、AS同士は回線lidle・lbusyだけでつながる。 *)
+process
+ ( origin_as                (* 起点O *)
+ | transit_as(as1)          (* AS1・AS2・AS3: 正常ASに共通のBGP処理 *)
+ | transit_as(as2)
+ | transit_as(as3)
+ | r1_as                    (* R1: 共通のBGP処理とAからの公開入力の受付 *)
+ | r2_as                    (* R2: 共通のBGP処理 *)
+   (* 攻撃者Aはプロセスとして書かず、ProVerifの攻撃者が公開チャネルを使って振る舞う。
+      net_o_aでOの広告を読み、net_a_r1でR1へ任意のprefix・PATHのUPDATEと撤回を何度でも送り、
+      newpfxでsubprefixの名前を読み、probe・settleで観測の開始を要求する。 *)
+ | init_prefix(base)        (* baseの状態セルの初期化。O→AS1の回線は、origin_asが置く初期広告で始まる。 *)
+   (* 任意個数の兄弟subprefixの初期化。新しい名前sごとに、空きのO→AS1の回線と状態セルを作り、名前をAへ公開する。 *)
+ | (!new s:PREFIX; (init_line(o,as1,s) | init_prefix(s) | out(newpfx,s)))
+ | forwarding_observer      (* 経路変化中の転送の観測 *)
+ | settle_observer )        (* 静止検査 *)
